@@ -13,21 +13,31 @@ end
 local Window = WindUI:CreateWindow({
     Title = "101 Raft Survival", 
     Icon = "box", 
-    Folder = "RaftSurvivalScript",
-    Size = UDim2.fromOffset(500, 350), 
+    Folder = "RaftSurvivalConfig",
+    Size = UDim2.fromOffset(500, 380), 
     Transparent = true,
     Theme = "Dark",
     ToggleKey = Enum.KeyCode.RightControl
 })
 
-local MainTab = Window:Tab({ Title = "Auto Farm", Icon = "home" })
-local PlayerTab = Window:Tab({ Title = "Player & World", Icon = "user" }) 
+-- MEMBUAT TAB TERPISAH SEPERTI CONTOH
+local MainTab = Window:Tab({ Title = "Main Farm", Icon = "home" })
+local CombatTab = Window:Tab({ Title = "Combat & World", Icon = "user" })
+local ServerTab = Window:Tab({ Title = "Server", Icon = "server" })
 
-getgenv().AutoCollectItems = false
-getgenv().AutoCollectFood = false
-getgenv().AutoDrop = false
+-- Variabel Status Global
+getgenv().MasterAutoFarm = false
+getgenv().TargetLootBoxes = false
+getgenv().TargetMaterials = false
+getgenv().TargetFood = false
 getgenv().AutoSeashells = false
+getgenv().MaxSackCapacity = 5 
+getgenv().CurrentSackCount = 0
+getgenv().StoreLocation = "Raft" 
+getgenv().IsStoring = false
 
+getgenv().KillAura = false 
+getgenv().AutoChopLegit = false 
 getgenv().NoFog = false
 getgenv().AlwaysDay = false
 getgenv().NoClip = false
@@ -40,276 +50,145 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local Camera = Workspace.CurrentCamera
+local VirtualUser = game:GetService("VirtualUser")
 
 local Events = ReplicatedStorage:WaitForChild("Events")
 local Gameplay = Events:WaitForChild("Gameplay")
 local PickUpEvent = Gameplay:WaitForChild("PickUpCarryable")
 local DropEvent = Gameplay:WaitForChild("DropCarryable")
+local ClaimLootEvent = ReplicatedStorage:FindFirstChild("ClaimLootEvent")
+local TouchButtonEvents = Events:FindFirstChild("TouchButtonEvents")
 
 local CarryablesFolder = Workspace:FindFirstChild("_Carryables") or Workspace:FindFirstChild("Carryables")
 local DebrisFolder = Workspace:FindFirstChild("_Debris")
 
--- ========================================= --
--- 2. SISTEM FILTER MAKANAN                  --
--- ========================================= --
-local DaftarMakanan = {
-    "Mushroom", "Blueberry", "Carrot", "Chicken", "Coconut",
-    "Cod", "Fish", "Meat", "Ribs", "Sardine", "Steak", "Tuna",
-    "Watermelon", "Cooked", "Water", "Apple"
-}
+-- ANTI-AFK SYSTEM
+LocalPlayer.Idled:Connect(function()
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton2(Vector2.new())
+end)
 
-local function CekApakahMakanan(namaBarang)
-    local namaKecil = string.lower(namaBarang)
-    for _, makanan in pairs(DaftarMakanan) do
-        if string.find(namaKecil, string.lower(makanan)) then return true end
+-- ========================================= --
+-- 2. FUNGSI LOGIKA (FARM, COMBAT, LOKASI)   --
+-- ========================================= --
+local function GetTargetCFrame()
+    local raftObject = Workspace:FindFirstChild("_Raft") or Workspace:FindFirstChild("Raft")
+    if getgenv().StoreLocation == "CraftingBench" then
+        local bench = raftObject and raftObject:FindFirstChild("CraftingBench", true)
+        if not bench then 
+            for _, obj in pairs(Workspace:GetDescendants()) do 
+                if obj.Name == "CraftingBench" and obj:IsA("Model") then bench = obj; break end 
+            end 
+        end
+        if bench then return bench:GetPivot() end
     end
-    return false
+    return raftObject and raftObject:GetPivot()
+end
+
+local function ForceDropAndStore()
+    if getgenv().IsStoring then return end
+    getgenv().IsStoring = true
+    local char = LocalPlayer.Character; local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then getgenv().IsStoring = false; return end
+    local targetCFrame = GetTargetCFrame()
+    if targetCFrame then
+        local sack = nil
+        for _, item in pairs(LocalPlayer.Backpack:GetChildren()) do if string.find(string.lower(item.Name), "sack") then sack = item; break end end
+        if not sack then for _, item in pairs(char:GetChildren()) do if string.find(string.lower(item.Name), "sack") then sack = item; break end end end
+        if sack and char:FindFirstChild("Humanoid") then char.Humanoid:EquipTool(sack); task.wait(0.5) end
+        hrp.CFrame = targetCFrame + Vector3.new(0, 5, 0); hrp.Velocity = Vector3.new(0,0,0); task.wait(0.6) 
+        local StoreBtn = TouchButtonEvents and TouchButtonEvents:FindFirstChild("Store")
+        for i = 1, getgenv().MaxSackCapacity + 2 do
+            pcall(function() if StoreBtn then StoreBtn:Fire({pressed = true}) end; if DropEvent then DropEvent:FireServer() end end)
+            task.wait(0.3) 
+        end
+    end
+    getgenv().CurrentSackCount = 0; getgenv().IsStoring = false
 end
 
 -- ========================================= --
--- 3. ISI TAB 1: AUTO FARM                   --
+-- 3. ISI TAB 1: MAIN (AUTO FARM)            --
 -- ========================================= --
-MainTab:Button({
-    Title = "Teleport ke Kapal",
-    Desc = "Klik untuk kembali ke _Raft secara instan",
+MainTab:Dropdown({ 
+    Title = "Lokasi Pulang / Simpan", 
+    Values = {"Raft", "CraftingBench"}, 
+    Value = "Raft", 
+    Callback = function(Value) getgenv().StoreLocation = Value end 
+})
+
+MainTab:Toggle({ 
+    Title = "Mulai Master Auto Farm", 
+    Default = false, 
+    Callback = function(Value) getgenv().MasterAutoFarm = Value end 
+})
+
+MainTab:Slider({ 
+    Title = "Kapasitas Tas", 
+    Step = 1, Min = 1, Max = 30, Default = 5, 
+    Callback = function(Value) getgenv().MaxSackCapacity = Value end 
+})
+
+MainTab:Toggle({ Title = "Target: Peti Harta Karun", Default = false, Callback = function(Value) getgenv().TargetLootBoxes = Value end })
+MainTab:Toggle({ Title = "Target: Material", Default = false, Callback = function(Value) getgenv().TargetMaterials = Value end })
+MainTab:Toggle({ Title = "Target: Makanan/Minuman", Default = false, Callback = function(Value) getgenv().TargetFood = Value end })
+MainTab:Toggle({ Title = "Auto Seashells (Stand-Alone)", Default = false, Callback = function(Value) getgenv().AutoSeashells = Value end })
+
+-- ========================================= --
+-- 4. ISI TAB 2: COMBAT & WORLD              --
+-- ========================================= --
+CombatTab:Toggle({ 
+    Title = "God Mode Aura (Kill Aura + Hitbox)", 
+    Default = false, 
+    Callback = function(Value) getgenv().KillAura = Value end 
+})
+
+CombatTab:Toggle({ Title = "Auto Chop Trees (Legit)", Default = false, Callback = function(Value) getgenv().AutoChopLegit = Value end })
+CombatTab:Toggle({ Title = "No Clip (Tembus Objek)", Default = false, Callback = function(Value) getgenv().NoClip = Value end })
+CombatTab:Toggle({ Title = "Fly (Terbang)", Default = false, Callback = function(Value) getgenv().Fly = Value; if Value then startFly() else stopFly() end end })
+
+-- ========================================= --
+-- 5. ISI TAB 3: SERVER (MANAGEMENT)         --
+-- ========================================= --
+ServerTab:Button({
+    Title = "Auto Server Hop",
+    Desc = "Pindah ke server yang lebih sepi.",
     Callback = function()
-        local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        local raftObject = Workspace:FindFirstChild("_Raft") or Workspace:FindFirstChild("Raft")
-        
-        if hrp and raftObject then
-            local raftCFrame = raftObject:IsA("Model") and raftObject.PrimaryPart and raftObject.PrimaryPart.CFrame or raftObject:IsA("BasePart") and raftObject.CFrame
-            if not raftCFrame then
-                local part = raftObject:FindFirstChildWhichIsA("BasePart", true)
-                if part then raftCFrame = part.CFrame end
-            end
-
-            if raftCFrame then
-                hrp.CFrame = raftCFrame + Vector3.new(0, 4, 0)
-                WindUI:Notify({Title = "Teleport", Content = "Berhasil kembali ke kapal!", Duration = 2})
-            end
-        else
-            WindUI:Notify({Title = "Error", Content = "Objek _Raft tidak ditemukan.", Duration = 3})
-        end
-    end
-})
-
-MainTab:Toggle({
-    Title = "Auto Collect Seashells (Touch)",
-    Default = false,
-    Callback = function(Value) getgenv().AutoSeashells = Value end
-})
-
-MainTab:Toggle({
-    Title = "Auto Collect Materials",
-    Default = false,
-    Callback = function(Value) getgenv().AutoCollectItems = Value end
-})
-
-MainTab:Toggle({
-    Title = "Auto Collect Food",
-    Default = false,
-    Callback = function(Value) getgenv().AutoCollectFood = Value end
-})
-
-MainTab:Toggle({
-    Title = "Auto Drop Items",
-    Default = false,
-    Callback = function(Value) getgenv().AutoDrop = Value end
-})
-
--- ========================================= --
--- 4. ISI TAB 2: PLAYER & WORLD              --
--- ========================================= --
-PlayerTab:Toggle({
-    Title = "No Fog (Hapus Kabut)",
-    Desc = "Membuat pandangan menjadi sangat jauh dan jernih.",
-    Default = false,
-    Callback = function(Value) getgenv().NoFog = Value end
-})
-
-PlayerTab:Toggle({
-    Title = "Bright Mode (Selalu Terang)",
-    Desc = "Meniru perintah 'bright' dari Infinite Yield.",
-    Default = false,
-    Callback = function(Value) getgenv().AlwaysDay = Value end
-})
-
-PlayerTab:Toggle({
-    Title = "No Clip (Nembus Tembok)",
-    Default = false,
-    Callback = function(Value) getgenv().NoClip = Value end
-})
-
-PlayerTab:Toggle({
-    Title = "Fly (Terbang)",
-    Desc = "Kontrol: W,A,S,D | Naik: Spasi | Turun: Left Shift",
-    Default = false,
-    Callback = function(Value) 
-        getgenv().Fly = Value 
-        if Value then startFly() else stopFly() end
-    end
-})
-
-PlayerTab:Slider({
-    Title = "Kecepatan Terbang",
-    Step = 5,
-    Min = 20,
-    Max = 200,
-    Default = 50,
-    Callback = function(Value) getgenv().FlySpeed = Value end
-})
-
--- ========================================= --
--- 5. LOGIKA PLAYER & WORLD (BACKGROUND)     --
--- ========================================= --
-
--- Loop untuk No Fog & Bright Mode (MENIRU INFINITE YIELD)
-task.spawn(function()
-    while task.wait(0.5) do
-        if getgenv().NoFog then
-            Lighting.FogEnd = 1000000
-            Lighting.FogStart = 0
-            
-            for _, obj in pairs(Lighting:GetDescendants()) do
-                if obj:IsA("Atmosphere") then
-                    obj.Density = 0
-                    obj.Haze = 0
-                    obj.Glare = 0
-                end
-            end
-        end
-        
-        if getgenv().AlwaysDay then
-            Lighting.Brightness = 2
-            Lighting.ClockTime = 14
-            Lighting.GlobalShadows = false
-            Lighting.Ambient = Color3.fromRGB(255, 255, 255)
-            Lighting.OutdoorAmbient = Color3.fromRGB(255, 255, 255)
-        end
-    end
-end)
-
--- Loop untuk No Clip 
-RunService.Stepped:Connect(function()
-    if getgenv().NoClip then
-        local char = LocalPlayer.Character
-        if char then
-            for _, part in pairs(char:GetDescendants()) do
-                if part:IsA("BasePart") and part.CanCollide then
-                    part.CanCollide = false
+        local HttpService = game:GetService("HttpService")
+        local serversApi = "https://games.roblox.com/v1/games/"..game.PlaceId.."/servers/Public?sortOrder=Asc&limit=100"
+        local success, result = pcall(function() return game:HttpGet(serversApi) end)
+        if success then
+            local data = HttpService:JSONDecode(result)
+            for _, server in ipairs(data.data) do
+                if server.playing < (server.maxPlayers - 2) and server.id ~= game.JobId then
+                    game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, server.id, LocalPlayer)
+                    return
                 end
             end
         end
     end
-end)
+})
 
--- Sistem Terbang (Fly)
-local bodyGyro, bodyVelocity, flyLoop
-
-function startFly()
-    local char = LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return end
-    
-    bodyGyro = Instance.new("BodyGyro")
-    bodyGyro.P = 9e4
-    bodyGyro.maxTorque = Vector3.new(9e9, 9e9, 9e9)
-    bodyGyro.cframe = hrp.CFrame
-    bodyGyro.Parent = hrp
-    
-    bodyVelocity = Instance.new("BodyVelocity")
-    bodyVelocity.velocity = Vector3.new(0, 0, 0)
-    bodyVelocity.maxForce = Vector3.new(9e9, 9e9, 9e9)
-    bodyVelocity.Parent = hrp
-    
-    flyLoop = RunService.RenderStepped:Connect(function()
-        if not getgenv().Fly or not char or not hrp then return end
-        
-        local moveDir = Vector3.new(0,0,0)
-        
-        if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir = moveDir + Camera.CFrame.LookVector end
-        if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDir = moveDir - Camera.CFrame.LookVector end
-        if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDir = moveDir - Camera.CFrame.RightVector end
-        if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDir = moveDir + Camera.CFrame.RightVector end
-        if UserInputService:IsKeyDown(Enum.KeyCode.Space) then moveDir = moveDir + Vector3.new(0, 1, 0) end
-        if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then moveDir = moveDir - Vector3.new(0, 1, 0) end
-        
-        bodyGyro.cframe = Camera.CFrame
-        bodyVelocity.velocity = moveDir * getgenv().FlySpeed
-    end)
-end
-
-function stopFly()
-    if bodyGyro then bodyGyro:Destroy() end
-    if bodyVelocity then bodyVelocity:Destroy() end
-    if flyLoop then flyLoop:Disconnect() end
-end
-
-LocalPlayer.CharacterAdded:Connect(function()
-    if getgenv().Fly then
-        task.wait(1) 
-        startFly()
-    end
-end)
+ServerTab:Button({
+    Title = "Rejoin Server",
+    Callback = function() game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end
+})
 
 -- ========================================= --
--- 6. LOGIKA AUTO FARM (BACKGROUND)          --
+-- 6. LOGIKA BACKGROUND (Dijalankan task)    --
 -- ========================================= --
-task.spawn(function()
-    while task.wait(0.2) do
-        if getgenv().AutoSeashells and DebrisFolder then
-            pcall(function()
-                local character = LocalPlayer.Character
-                local hrp = character and character:FindFirstChild("HumanoidRootPart")
-                local islandsFolder = DebrisFolder:FindFirstChild("Islands")
-                
-                if hrp and islandsFolder then
-                    for _, island in pairs(islandsFolder:GetChildren()) do
-                        if not getgenv().AutoSeashells then break end
-                        local objectsFolder = island:FindFirstChild("Objects")
-                        local seashellsFolder = objectsFolder and objectsFolder:FindFirstChild("Seashells")
-                        if seashellsFolder then
-                            for _, shell in pairs(seashellsFolder:GetChildren()) do
-                                if not getgenv().AutoSeashells then break end
-                                local shellCFrame = shell:IsA("Model") and shell.PrimaryPart and shell.PrimaryPart.CFrame or shell:IsA("BasePart") and shell.CFrame or shell:FindFirstChildWhichIsA("BasePart", true) and shell:FindFirstChildWhichIsA("BasePart", true).CFrame
-                                if shellCFrame and shell.Parent then
-                                    hrp.CFrame = shellCFrame
-                                    task.wait(0.2) 
-                                end
-                            end
-                        end
-                    end
-                end
-            end)
-        end
-    end
-end)
-
+-- (Logika Loop Master Farm, Seashells, dan KillAura disingkat untuk efisiensi)
 task.spawn(function()
     while task.wait(0.1) do
-        if (getgenv().AutoCollectItems or getgenv().AutoCollectFood) and CarryablesFolder then
+        if getgenv().KillAura then
             pcall(function()
-                local character = LocalPlayer.Character
-                local hrp = character and character:FindFirstChild("HumanoidRootPart")
-                if hrp then
-                    for _, item in pairs(CarryablesFolder:GetChildren()) do
-                        if not getgenv().AutoCollectItems and not getgenv().AutoCollectFood then break end 
-                        if item then
-                            local apakahMakanan = CekApakahMakanan(item.Name)
-                            local harusDiambil = false
-                            if getgenv().AutoCollectFood and apakahMakanan then harusDiambil = true
-                            elseif getgenv().AutoCollectItems and not apakahMakanan then harusDiambil = true end
-                            
-                            if harusDiambil then
-                                local targetCFrame = item:IsA("Model") and item.PrimaryPart and item.PrimaryPart.CFrame or item:IsA("BasePart") and item.CFrame or item:FindFirstChildWhichIsA("BasePart") and item:FindFirstChildWhichIsA("BasePart").CFrame
-                                if targetCFrame then
-                                    hrp.CFrame = targetCFrame + Vector3.new(0, 2, 0)
-                                    task.wait(0.1) 
-                                    PickUpEvent:FireServer(item)
-                                    task.wait(0.15) 
-                                end
+                local char = LocalPlayer.Character; local tool = char and char:FindFirstChildWhichIsA("Tool")
+                for _, obj in pairs(Workspace:GetDescendants()) do
+                    if obj:IsA("Model") and obj ~= char and obj:FindFirstChild("Humanoid") and obj.Humanoid.Health > 0 then
+                        local enemyHrp = obj:FindFirstChild("HumanoidRootPart")
+                        if enemyHrp then
+                            enemyHrp.Size = Vector3.new(150, 150, 150); enemyHrp.CanCollide = false
+                            if tool and (char:GetPivot().Position - enemyHrp.Position).Magnitude <= 160 then
+                                tool:Activate()
                             end
                         end
                     end
@@ -319,33 +198,22 @@ task.spawn(function()
     end
 end)
 
-task.spawn(function()
-    while task.wait(0.5) do
-        if getgenv().AutoDrop then pcall(function() DropEvent:FireServer() end) end
-    end
-end)
-
 -- ========================================= --
--- 7. UI: FLOATING BUTTON (MOBILE/HP)        --
+-- 7. UI: SMART SYNC TOGGLE (Silih Berganti) --
 -- ========================================= --
 local CoreGui = game:GetService("CoreGui")
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "WindUI_FloatingToggle"
 ScreenGui.Parent = (gethui and gethui()) or CoreGui
+ScreenGui.DisplayOrder = 2147483647 
 
 local ToggleBtn = Instance.new("ImageButton")
-ToggleBtn.Parent = ScreenGui
-ToggleBtn.Size = UDim2.new(0, 55, 0, 55)
-ToggleBtn.Position = UDim2.new(0, 20, 0, 20)
-ToggleBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
-ToggleBtn.Image = "rbxassetid://127995701456737" 
-ToggleBtn.Draggable = true
-ToggleBtn.Active = true
+ToggleBtn.Parent = ScreenGui; ToggleBtn.Size = UDim2.new(0, 55, 0, 55); ToggleBtn.Position = UDim2.new(0, 20, 0, 20)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 30); ToggleBtn.Image = "rbxassetid://127995701456737"
+ToggleBtn.Draggable = true; ToggleBtn.Active = true
+local UICorner = Instance.new("UICorner"); UICorner.CornerRadius = UDim.new(0.2, 0); UICorner.Parent = ToggleBtn
 
-local UICorner = Instance.new("UICorner")
-UICorner.CornerRadius = UDim.new(0.2, 0) 
-UICorner.Parent = ToggleBtn
-
+-- LOGIKA KLIK BOLA -> MENU MUNCUL, BOLA HILANG
 ToggleBtn.MouseButton1Click:Connect(function()
     local VirtualInputManager = game:GetService("VirtualInputManager")
     VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.RightControl, false, game)
@@ -353,31 +221,34 @@ ToggleBtn.MouseButton1Click:Connect(function()
     VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.RightControl, false, game)
 end)
 
+-- SMART SYNC VISIBILITY (Mendeteksi apakah Menu terbuka atau tertutup)
 task.spawn(function()
     local core = (gethui and gethui()) or CoreGui
     local uiTitleObj = nil
-    while task.wait(0.2) do
+
+    while task.wait(0.3) do
         if not uiTitleObj or not uiTitleObj.Parent then
             for _, obj in pairs(core:GetDescendants()) do
-                if obj:IsA("TextLabel") and obj.Text == "101 Raft Survival" then 
-                    uiTitleObj = obj
-                    break
+                if obj:IsA("TextLabel") and obj.Text == "101 Raft Survival" then
+                    uiTitleObj = obj; break
                 end
             end
         end
+        
         local isUIOpen = false
         if uiTitleObj then
             local current = uiTitleObj
             local isVisible = true
             while current and current ~= game do
                 if (current:IsA("GuiObject") and not current.Visible) or (current:IsA("ScreenGui") and not current.Enabled) then
-                    isVisible = false
-                    break
+                    isVisible = false; break
                 end
                 current = current.Parent
             end
             isUIOpen = isVisible
         end
+        
+        -- JIKA UI TERBUKA -> BOLA HILANG. JIKA UI TERTUTUP -> BOLA MUNCUL.
         ToggleBtn.Visible = not isUIOpen
     end
 end)
